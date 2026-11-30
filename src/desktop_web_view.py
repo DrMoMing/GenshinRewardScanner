@@ -1,3 +1,6 @@
+# Required Notice: Copyright (c) 2026 DrMoMing (https://github.com/DrMoMing/GenshinRewardScanner)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# AI-generated project code: written and modified with OpenAI Codex.
 """Desktop presentation transport. Scanner actions remain on the Tk owner."""
 import json
 import os
@@ -255,7 +258,7 @@ class DesktopView:
         if kind == 'ready':
             self.ready = True
             self.last_state = None
-        elif kind == 'page' and message.get('page') in ('scan','space','settings','help'):
+        elif kind == 'page' and message.get('page') in ('scan','space','presets','settings','help'):
             self.current_page=message['page']
         elif kind == 'profile_ready':
             self.profile_path = message['path']
@@ -302,6 +305,8 @@ class DesktopView:
                         return self.actions[name](args['values'])
                     if name == 'open_license_folder' and set(args)=={'relative'}:
                         return self.actions[name](args['relative'])
+                    if name in ('enable_excel_preset','excel_preset_preview') and set(args)=={'preset'}:
+                        return self.actions[name](args['preset'])
                     if name == 'convert_json' and set(args)=={'source','output'}:
                         return self.actions[name](args['source'],args['output'])
                     if name == 'open_batch' and set(args)=={'name','record'} and isinstance(args['name'],str) and type(args['record']) is bool:

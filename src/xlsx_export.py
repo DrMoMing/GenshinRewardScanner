@@ -3,6 +3,7 @@
 # AI-generated project code: written and modified with OpenAI Codex.
 """逐件事件追加到同一工作簿；XLSX 文件与桌面 Excel 使用同一表格布局。"""
 import argparse
+from copy import copy
 from datetime import datetime, timezone, timedelta
 from functools import lru_cache
 from decimal import Decimal
@@ -20,7 +21,7 @@ def local_time(at_ns=None):
     return datetime.fromtimestamp(at_ns/1e9).astimezone() if at_ns is not None else datetime.now().astimezone()
 from functools import wraps
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font
+from user_controls import EXCEL_PRESETS
 
 BASE_HEADERS=['序号','种类','数量','数量可信','名称','星级','部位','等级','主词条名称','主词条数值','副词条数',None]
 HEADERS=BASE_HEADERS+sum(([f'副词条{i}名称',f'副词条{i}数值',f'副词条{i}档位']+([f'副词条{i}待激活'] if i==4 else []) for i in range(1,5)),[])+['套装']
@@ -28,20 +29,54 @@ STATE_HEADERS=['扫描次数','会话ID','开始时间','结束时间','状态',
 VERSION_HEADERS=BASE_HEADERS+sum(([f'副词条{i}名称',f'副词条{i}档位']+([f'副词条{i}待激活'] if i==4 else []) for i in range(1,5)),[])+['套装']
 MAIN_COLUMN=HEADERS.index('主词条数值')+1
 LEVEL_INDEX=HEADERS.index('等级')
+COLUMN_WIDTH=18
+SPACER_COLUMN=12
+SPACER_WIDTH=4
 
-def version_values(item):
-    result=base_values(item)
+
+@lru_cache(maxsize=1)
+def default_file_theme():
+    from openpyxl.writer.theme import theme_xml
+    from xml.etree import ElementTree as ET
+
+    # Match the font theme of a new Excel workbook. Cell fonts still inherit
+    # the workbook's Normal style, including when an existing file is opened.
+    drawing={'a':'http://schemas.openxmlformats.org/drawingml/2006/main'}
+    theme=ET.fromstring(theme_xml)
+    for group,latin,chinese in (('majorFont','Aptos Display','等线 Light'),
+                                ('minorFont','Aptos Narrow','等线')):
+        fonts=theme.find(f'.//a:fontScheme/a:{group}',drawing)
+        fonts.find('a:latin',drawing).set('typeface',latin)
+        fonts.find("a:font[@script='Hans']",drawing).set('typeface',chinese)
+    return ET.tostring(theme,encoding='utf-8')
+
+def stat_name(name,raw,preset):
+    if preset=='original':return name
+    base={'生命':'生命值','生命值':'生命值','攻击':'攻击力','攻击力':'攻击力',
+          '防御':'防御力','防御力':'防御力'}.get(name)
+    percent=str(raw).endswith('%')
+    if base:
+        if preset=='clear':return base+('%' if percent else '')
+        letter={'生命值':'s','攻击力':'g','防御力':'f'}[base]
+        return letter.upper() if percent else letter
+    if preset=='letters':
+        return {'暴击率':'b','暴击伤害':'B','元素精通':'J','元素充能效率':'C'}.get(name,name)
+    return name
+
+
+def version_values(item,preset='original'):
+    result=base_values(item,preset)
     for i in range(4):
         detail=item.get('副词条明细',[]);q=detail[i] if i<len(detail) else None
-        result += [q['名称'],tier(item,q)] if q else ['','']
+        result += [stat_name(q['名称'],q['数值'],preset),tier(item,q)] if q else ['','']
         if i==3:result += [q.get('待激活',False) if q and str(item.get('星级','')).startswith('5') else '']
     return result+[item.get('套装','')]
 
 
 @lru_cache(maxsize=1)
-def table():
+def stat_tables():
     root=Path(os.environ.get('DOMAIN_RESOURCE_ROOT',Path(__file__).resolve().parents[1]))
-    return json.loads((root/'Assets/原神/圣遗物数值/用户数值表.json').read_text(encoding='utf-8'))['副词条单档']
+    return json.loads((root/'Assets/原神/圣遗物数值/用户数值表.json').read_text(encoding='utf-8'))
 
 
 def tier(item,q):
@@ -49,7 +84,7 @@ def tier(item,q):
     match=re.search(r'[1-5]',str(item.get('星级','')))
     if not match:return ''
     raw=q['数值'];key=q['名称']+('%' if raw.endswith('%') else '')
-    slots=table().get(match[0],{}).get(key,[])
+    slots=stat_tables()['副词条单档'].get(match[0],{}).get(key,[])
     hits=[str(i+1) for i,v in enumerate(slots) if v is not None and v.endswith('%')==raw.endswith('%') and Decimal(v.rstrip('%'))==Decimal(raw.rstrip('%'))]
     return '/'.join(hits)+'档' if hits else '未匹配'
 
@@ -67,17 +102,17 @@ def number(raw):
     return float(raw[:-1])/100 if raw.endswith('%') else float(raw)
 
 
-def base_values(item):
+def base_values(item,preset='original'):
     name,value=main_stat(item)
-    fields=dict(item,主词条名称=name,主词条数值=number(value))
+    fields=dict(item,主词条名称=stat_name(name,value,preset),主词条数值=number(value))
     return [fields.get(key,'') for key in BASE_HEADERS]
 
 
-def values(item):
-    result=base_values(item)
+def values(item,preset='original'):
+    result=base_values(item,preset)
     for i in range(4):
         detail=item.get('副词条明细',[]);q=detail[i] if i<len(detail) else None
-        result += [q['名称'],number(q['数值']),tier(item,q)] if q else ['','','']
+        result += [stat_name(q['名称'],q['数值'],preset),number(q['数值']),tier(item,q)] if q else ['','','']
         if i==3:result += [q.get('待激活',False) if q and str(item.get('星级','')).startswith('5') else '']
     return result+[item.get('套装','')]
 
@@ -93,15 +128,57 @@ def version_formats(item):
     return {MAIN_COLUMN:formats(item)[MAIN_COLUMN]}
 
 
+def preset_preview(preset):
+    tables=stat_tables()
+    sub=list(tables['副词条单档']['5'].items())
+    main=[]
+    for key,value in tables['主词条初值']['5'].items():
+        name=key.removesuffix('%')
+        if name=='元素伤害加成':
+            main.extend((element+name,value) for element in '火水风雷草冰岩')
+        else:
+            main.append((name,value))
+    items=[]
+    for i,(name,raw) in enumerate(main):
+        details=[]
+        main_key=name+('%' if raw.endswith('%') else '')
+        for key,slots in sub[i%len(sub):]+sub[:i%len(sub)]:
+            if key==main_key:continue
+            value=slots[(i+len(details))%len(slots)]
+            details.append({'名称':key.removesuffix('%'),'数值':value})
+            if len(details)==4:break
+        items.append(dict(序号=i+1,种类='圣遗物',数量=1,数量可信=True,名称='示例圣遗物',星级='5★',
+                          等级='+0',主词条名称=name,主词条数值=raw,副词条数=4,套装='示例套装',副词条明细=details))
+
+    def sheet(name,headers,render,format_row):
+        rows=[]
+        for item in items:
+            values=render(item,preset)
+            for column,fmt in format_row(item).items():
+                if fmt=='0.0%' and isinstance(values[column-1],(int,float)):
+                    values[column-1]=f'{values[column-1]:.1%}'
+            rows.append(values)
+        return dict(name=name,columns=headers,rows=rows)
+    return dict(preset=preset,sheets=[
+        sheet('完整结果',HEADERS,values,formats),
+        sheet('档位版本',VERSION_HEADERS,version_values,version_formats),
+        dict(name='扫描状态',columns=STATE_HEADERS,rows=[
+            [1,'示例会话','2026-11-29 12:00:00','2026-11-29 12:00:20','完整扫描已通过校验',len(items)]])])
+
+
 class FileSink:
     def __init__(self,path,first_sheet='获得物'):
         self.path=Path(path)
         if self.path.suffix.lower()!='.xlsx':raise ValueError('目标必须为 .xlsx 文件')
         self.path.parent.mkdir(parents=True,exist_ok=True)
         self.saved_signature=self.signature()
-        self.book=load_workbook(self.path) if self.path.exists() else Workbook()
+        if self.saved_signature is None:
+            self.book=Workbook()
+            self.book.loaded_theme=default_file_theme()
+            self.book.active.title=first_sheet
+        else:
+            self.book=load_workbook(self.path)
         self.check_unchanged()
-        if not self.path.exists():self.book.active.title=first_sheet
     def ensure(self,name):
         return self.book[name] if name in self.book.sheetnames else self.book.create_sheet(name)
     def arrange_scan_sheets(self, sheets):
@@ -153,12 +230,13 @@ class FileSink:
     def write_block(self,sheet,row,data):
         for offset,values in enumerate(data):self.write(sheet,row+offset,values)
     def style(self,sheet,row):
-        for cell in sheet[row]:cell.font=Font(bold=True)
         from openpyxl.utils import get_column_letter
-        for col,cell in enumerate(sheet[row],1):
-            name=cell.value
-            sheet.column_dimensions[get_column_letter(col)].width=4 if name is None else 26 if name in ('名称','套装','主词条名称') else 18
-        sheet.freeze_panes='A2'
+        for col in range(1,len(HEADERS)+1):
+            cell=sheet.cell(row,col)
+            font=copy(cell.font)
+            font.bold=True
+            cell.font=font
+            sheet.column_dimensions[get_column_letter(col)].width=SPACER_WIDTH if col==SPACER_COLUMN else COLUMN_WIDTH
     def signature(self):
         if not self.path.exists():return None
         stat=self.path.stat()
@@ -361,8 +439,8 @@ class ComSink:
     @com_retry
     def style(self,sheet,row):
         header=sheet.Range(sheet.Cells(row,1),sheet.Cells(row,len(HEADERS)))
-        header.Font.Bold=True;header.Columns.ColumnWidth=18
-        sheet.Cells(row,12).EntireColumn.ColumnWidth=4
+        header.Font.Bold=True;header.Columns.ColumnWidth=COLUMN_WIDTH
+        sheet.Cells(row,SPACER_COLUMN).EntireColumn.ColumnWidth=SPACER_WIDTH
     @com_retry
     def probe(self):
         # 读取真实工作簿集合，不能只看消费进程是否还活着。
@@ -382,9 +460,10 @@ class ComSink:
 
 
 class JournalBook:
-    def __init__(self,sink,sheet='获得物'):
+    def __init__(self,sink,sheet='获得物',preset='original'):
         if sheet.casefold() in ('档位版本','扫描状态'):
             raise ValueError('请为完整结果使用不同于“档位版本”和“扫描状态”的工作表名')
+        self.preset=preset
         self.sink=sink;self.sheet=sink.ensure(sheet);self.tiers=sink.ensure('档位版本');self.state=sink.ensure('扫描状态')
         if sink.last(self.state)==0:sink.write(self.state,1,STATE_HEADERS)
         elif [sink.read(self.state,1,c) for c in range(1,7)]!=STATE_HEADERS:
@@ -396,6 +475,8 @@ class JournalBook:
         self.count=max([int(sink.read(self.state,r,1) or 0) for r in range(2,sink.last(self.state)+1)]+[0])
         sink.arrange_scan_sheets((self.sheet,self.tiers,self.state))
         self.active=None;sink.save()
+    def row_values(self,item,version=False):
+        return (version_values if version else values)(item,self.preset)
     def single(self,session,success,items=None,save=True,started_at_ns=None,ended_at_ns=None):
         if self.active:raise ValueError('单卡会话与未完成整趟重叠')
         items=items or []
@@ -403,11 +484,11 @@ class JournalBook:
         self.count+=1;start_time=local_time(started_at_ns);end_time=local_time(ended_at_ns);started=start_time.isoformat(timespec='seconds')
         label=f'扫描第{self.count}次，开始（{start_time:%Y-%m-%d %H:%M:%S}）';end=f'扫描第{self.count}次，结束'+('' if success else '（失败，残表）')+f'（{end_time:%Y-%m-%d %H:%M:%S}）'
         first=self.sink.last(self.sheet)+1;tier_first=self.sink.last(self.tiers)+1
-        self.sink.write_block(self.sheet,first,[[label],HEADERS]+[values(item) for item in items]+[[end]])
+        self.sink.write_block(self.sheet,first,[[label],HEADERS]+[self.row_values(item) for item in items]+[[end]])
         self.sink.style(self.sheet,first+1)
         for offset,item in enumerate(items):self.sink.format_row(self.sheet,first+2+offset,formats(item))
         artifacts=[item for item in items if item.get('种类')=='圣遗物']
-        self.sink.write_block(self.tiers,tier_first,[[label],VERSION_HEADERS]+[version_values(item) for item in artifacts]+[[end]])
+        self.sink.write_block(self.tiers,tier_first,[[label],VERSION_HEADERS]+[self.row_values(item,True) for item in artifacts]+[[end]])
         self.sink.style(self.tiers,tier_first+1)
         for offset,item in enumerate(artifacts):self.sink.format_row(self.tiers,tier_first+2+offset,version_formats(item))
         self.sink.write(self.state,self.sink.last(self.state)+1,[self.count,session,started,end_time.isoformat(timespec='seconds'),'完整扫描已通过校验' if success else '扫描失败：残表不可作为完整结果',len(items)])
@@ -429,14 +510,14 @@ class JournalBook:
         index=int(item['序号'])
         if index not in self.active['rows']:
             self.active['rows'][index]=self.sink.last(self.sheet)+1
-        self.sink.write(self.sheet,self.active['rows'][index],values(item),formats(item))
+        self.sink.write(self.sheet,self.active['rows'][index],self.row_values(item),formats(item))
         self.version_item(item)
         if save:self.sink.save()
     def version_item(self,item):
         if item.get('种类')!='圣遗物':return
         index=int(item['序号'])
         if index not in self.active['tier_rows']:self.active['tier_rows'][index]=self.sink.last(self.tiers)+1
-        self.sink.write(self.tiers,self.active['tier_rows'][index],version_values(item),version_formats(item))
+        self.sink.write(self.tiers,self.active['tier_rows'][index],self.row_values(item,True),version_formats(item))
 
     def prepare_montage(self,path,complete,expected_items):
         """Place one provisional picture without reserving data/marker cells."""
@@ -466,7 +547,7 @@ class JournalBook:
         def normalized(values):return [('bool',v) if isinstance(v,bool) else None if v=='' else v for v in values]
         patches={}
         for row,item in zip(rows,items):
-            desired=version_values(item) if version else values(item)
+            desired=self.row_values(item,version)
             observed=list(actual[row])
             # Excel coerces an assigned '+0' level to numeric 0. Only this
             # schema column accepts that equivalence; names/digits still compare
@@ -506,7 +587,7 @@ class JournalBook:
                 missing=[q for q in selected if int(q['序号']) not in self.active[key]]
                 if not missing:continue
                 first=self.sink.last(sheet)+1
-                data=[version_values(q) if version else values(q) for q in missing]
+                data=[self.row_values(q,version) for q in missing]
                 fmts=[version_formats(q) if version else formats(q) for q in missing]
                 self.sink.write_block(sheet,first,data)
                 self.sink.format_block(sheet,first,fmts)
@@ -547,8 +628,8 @@ class JournalBook:
         print('[表格收尾细分] '+json.dumps({'scan':self.count,'at_ns':time.time_ns(),'phases':phases},ensure_ascii=False),flush=True)
 
 
-def write_xlsx(items,path,status='完整扫描已通过校验',sheet='获得物',montage=None):
-    book=JournalBook(FileSink(path,first_sheet=sheet),sheet);book.begin(datetime.now().astimezone().isoformat())
+def write_xlsx(items,path,status='完整扫描已通过校验',sheet='获得物',montage=None,preset='original'):
+    book=JournalBook(FileSink(path,first_sheet=sheet),sheet,preset);book.begin(datetime.now().astimezone().isoformat())
     if montage:book.active['montage']=(montage,True)
     book.end('失败' not in status,items)
 
@@ -572,7 +653,7 @@ def closing_event_pending(stream,limit=4,max_line=256*1024):
     finally:stream.seek(position)
 
 
-def watch(events,output,live=False,sheet='获得物',persistent=False):
+def watch(events,output,live=False,sheet='获得物',persistent=False,preset='original'):
     # Observe the exact owning GUI process handle, not a reusable PID.
     owner_handle=None
     if os.name=='nt' and os.environ.get('DOMAIN_OWNER_PID'):
@@ -589,7 +670,7 @@ def watch(events,output,live=False,sheet='获得物',persistent=False):
             # 桌面连接失败不能静默切换文件写入，避免错误覆盖用户文件。
             raise
     if sink is None:sink=FileSink(output,first_sheet=sheet)
-    book=JournalBook(sink,sheet);offset=0;dirty_since=None
+    book=JournalBook(sink,sheet,preset);offset=0;dirty_since=None
     Path(str(events)+'.ready').write_text(json.dumps({'scan':book.count,'path':str(sink.path),'mode':'桌面Excel/WPS' if isinstance(sink,ComSink) else 'XLSX文件（不要打开锁定）'},ensure_ascii=False),encoding='utf-8')
     while True:
         if owner_handle and kernel.WaitForSingleObject(owner_handle,0)!=0x102:
@@ -679,8 +760,15 @@ _instrument_class(FileSink,['picture','reposition_picture','read_rows','write_ce
 _instrument_class(JournalBook,['begin','item','reconcile','end','single','prepare_montage'])
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('json',nargs='?');ap.add_argument('--output');ap.add_argument('--watch');ap.add_argument('--live-excel',action='store_true');ap.add_argument('--sheet',default='获得物');ap.add_argument('--persistent',action='store_true');a=ap.parse_args()
-    if a.watch:return watch(a.watch,a.output,a.live_excel,a.sheet,a.persistent)
+    ap=argparse.ArgumentParser();ap.add_argument('json',nargs='?');ap.add_argument('--output');ap.add_argument('--watch');ap.add_argument('--live-excel',action='store_true');ap.add_argument('--sheet',default='获得物');ap.add_argument('--persistent',action='store_true')
+    ap.add_argument('--preset',choices=EXCEL_PRESETS,default='original')
+    ap.add_argument('--preset-previews', type=Path)
+    a=ap.parse_args()
+    if a.preset_previews:
+        previews = {name:preset_preview(name) for name in EXCEL_PRESETS}
+        a.preset_previews.write_text(json.dumps(previews,ensure_ascii=False,separators=(',',':')),encoding='utf8')
+        return 0
+    if a.watch:return watch(a.watch,a.output,a.live_excel,a.sheet,a.persistent,a.preset)
     if not a.json:ap.error('请提供格式化JSON')
-    source=Path(a.json);data=json.loads(source.read_text(encoding='utf-8'));write_xlsx(data['获得物'],a.output or source.with_suffix('.xlsx'),sheet=a.sheet,montage=data.get('横排拼图'));return 0
+    source=Path(a.json);data=json.loads(source.read_text(encoding='utf-8'));write_xlsx(data['获得物'],a.output or source.with_suffix('.xlsx'),sheet=a.sheet,montage=data.get('横排拼图'),preset=a.preset);return 0
 if __name__=='__main__':raise SystemExit(main())

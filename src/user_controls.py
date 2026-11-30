@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 
 SHORTCUT_WARNING = '有快捷键被占用，注册失败，请到设置里查看'
+EXCEL_PRESETS = {'original':'原始输出', 'clear':'简单区分', 'letters':'字母版'}
+
+
+def excel_preset(value):
+    return value if isinstance(value,str) and value in EXCEL_PRESETS else 'original'
 
 DEFAULT = {'hotkey': 'ctrl+alt+s', 'single_hotkey':'ctrl+alt+d','montage_hotkey':'ctrl+alt+p','cancel_hotkey':'ctrl+alt+x','row_info':False, 'quit_hotkey': 'ctrl+alt+q', 'overlay_hotkey':'ctrl+alt+o', 'sound': True, 'live_excel': True, 'xlsx_target': '', 'xlsx_sheet': '获得物','scan_stars':[2,3,4,5]}
 KEYS = {'space': 0x20, 'enter': 0x0D, 'tab': 0x09, 'escape': 0x1B,

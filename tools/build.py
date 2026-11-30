@@ -56,10 +56,16 @@ def compile_host(destination):
     temporary = ROOT/'.build/compiler-temp'
     temporary.mkdir(parents=True, exist_ok=True)
     references = ['WPF/PresentationFramework.dll', 'WPF/PresentationCore.dll', 'WPF/WindowsBase.dll', 'System.Xaml.dll']
+    previews = temporary/'ExcelPresetPreviews.json'
+    subprocess.run([sys.executable,'-c',
+        "import runpy,sys; from pathlib import Path; sys.path.insert(0,str(Path(sys.argv[1]).parent)); sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')",
+        str(ROOT/'src/xlsx_export.py'),'--preset-previews',str(previews)],
+        check=True,env=dict(os.environ,DOMAIN_RESOURCE_ROOT=str(ROOT)))
     subprocess.run([str(framework/'csc.exe'), '/nologo', '/target:winexe', '/platform:x64',
+        '/resource:'+str(previews)+',ExcelPresetPreviews.json',
         '/codepage:65001', '/utf8output', '/out:'+str(destination/'NativeDesktopHost.exe'),
         '/win32manifest:'+str(ROOT/'packaging/desktop_web_host.manifest'),
-        '/win32icon:'+str(source/'brand.ico'), '/reference:System.Web.Extensions.dll', '/reference:Microsoft.CSharp.dll',
+        '/win32icon:'+str(source/'brand.ico'), '/reference:System.Windows.Forms.dll', '/reference:System.Web.Extensions.dll', '/reference:Microsoft.CSharp.dll',
         *['/reference:'+str(framework/name) for name in references], *map(str, sorted(source.glob('*.cs')))], check=True,
         env=dict(os.environ, TEMP=str(temporary), TMP=str(temporary)))
     for path in source.glob('*'):
@@ -96,6 +102,11 @@ def main():
     shutil.copytree(host, payload/'desktop_host', dirs_exist_ok=True)
     (payload/'desktop_host/preview.json').unlink(missing_ok=True)
     (payload/'发行资料/manifest.json').write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf8')
+    import tkinter
+    from PyInstaller.utils.hooks.tcl_tk import tcltk_info
+    tkinter.Tcl()
+    if not tcltk_info.available:
+        raise RuntimeError('PyInstaller cannot discover a usable Tcl/Tk runtime')
     command = [sys.executable, '-m', 'PyInstaller', '--clean', '--noconfirm', '--onedir', '--windowed',
         '--uac-admin', '--name', 'DomainScanner', '--contents-directory', '_运行依赖', '--distpath', str(output),
         '--workpath', str(ROOT/'.build/pyinstaller'), '--specpath', str(ROOT/'.build'),
@@ -114,12 +125,20 @@ def main():
     # replaceable Maa DLL; discovery must not silently substitute upstream DLLs.
     shutil.copytree(payload, dist/'_运行依赖', dirs_exist_ok=True)
     shutil.copy2(ROOT/'使用说明.txt', dist/'使用说明.txt')
+    from PyInstaller.archive.readers import CArchiveReader
+    archive = CArchiveReader(str(dist/'DomainScanner.exe')).open_embedded_archive('PYZ.pyz')
+    libs = dist/'_运行依赖'
+    if 'tkinter' not in archive.toc or not all((libs/name).is_file() for name in
+            ('_tkinter.pyd', '_tcl_data/init.tcl', '_tk_data/tk.tcl')):
+        raise RuntimeError('Frozen app is missing Tkinter or Tcl/Tk files')
+    from package_gate import verify_package
+    verify_package(dist, ROOT/'.build/verification')
     if args.iscc:
         subprocess.run([str(args.iscc), '/Qp', '/DPayload='+str(dist), '/DReleaseOutput='+str(dist),
-            '/DStarterData='+str(support/'starter_data'), '/DReleaseVersion='+config['version'], str(ROOT/'packaging/installer.iss')], check=True)
+            '/DStarterData='+str(support/'starter_data'), str(ROOT/'packaging/installer.iss')], check=True)
         sys.path.insert(0, str(ROOT/'packaging'))
         from installer_manifest import require_admin
-        require_admin(dist/('DomainScanner_Setup_'+config['version']+'.exe'))
+        require_admin(dist/'DomainScanner_Setup_0.3.0-preview.9.exe')
     print(str(dist))
 
 

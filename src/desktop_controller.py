@@ -1,3 +1,6 @@
+# Required Notice: Copyright (c) 2026 DrMoMing (https://github.com/DrMoMing/GenshinRewardScanner)
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# AI-generated project code: written and modified with OpenAI Codex.
 """Desktop presentation adapter over the existing scanner action owner."""
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -75,6 +78,7 @@ class DesktopController:
             return kind(root,value)
         self.options = {name:variable(value) for name,value in dict(
             sound=config.get('sound',True),overlay_opacity=opacity,overlay_exclude=exclude,
+            excel_preset=U.excel_preset(config.get('excel_preset')),
             overlay_locked=visual.get('locked','0')=='1',
             overlay_auto_lock=config.get('overlay_auto_lock',True),
             auto_enabled=config.get('auto_cleanup',False),auto_mode=config.get('cleanup_mode','batches'),
@@ -105,7 +109,8 @@ class DesktopController:
                 actions.pop(name,None)
             actions.update(update_shortcuts=self.update_shortcuts,documents=self.documents,
                            open_licenses=self.open_license_folder,open_license_folder=self.open_license_folder,
-                           convert_json=self.convert_json,open_batch=self.open_batch,convert_batches=self.convert_batches,export_batch_json=self.export_batch_json)
+                           convert_json=self.convert_json,open_batch=self.open_batch,convert_batches=self.convert_batches,export_batch_json=self.export_batch_json,
+                           enable_excel_preset=self.enable_excel_preset,excel_preset_preview=self.excel_preset_preview)
         if parent is not None:
             for child in parent.winfo_children():
                 child.grid_remove()
@@ -244,6 +249,34 @@ class DesktopController:
     def export_batch_json(self,names,destination,completion=None):
         self._save_batches(names,destination,as_json=True,completion=completion)
 
+    def enable_excel_preset(self,preset):
+        if U.excel_preset(preset)!=preset:
+            raise ValueError('表格预设无效')
+        if not self.cleanup_safe() or self.io_busy:
+            raise ValueError('请停止监听并等待任务和导出结束后切换预设')
+        path=Path(self.context['H'].SETTINGS_PATH)
+        config=U.read_settings(path)
+        config['excel_preset']=preset
+        with tempfile.NamedTemporaryFile('w',encoding='utf8',dir=path.parent,suffix='.tmp',delete=False) as stream:
+            temporary=Path(stream.name)
+            json.dump(config,stream,ensure_ascii=False,indent=2)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        self.options['excel_preset'].set(preset)
+        return {'preset':preset}
+
+    def excel_preset_preview(self,preset):
+        if U.excel_preset(preset)!=preset:
+            raise ValueError('表格预设无效')
+        from xlsx_export import preset_preview
+        return preset_preview(preset)
+
+    def workbook_preset(self):
+        option=getattr(self,'options',{}).get('excel_preset')
+        return U.excel_preset(option.get() if option else None)
+
     def _save_batches(self,names,destination,as_json,completion=None):
         if not self.cleanup_safe() or self.io_busy:raise ValueError('请停止监听并等待当前任务完成后导出批次产物')
         names=tuple(names)
@@ -263,6 +296,7 @@ class DesktopController:
             raise ValueError('不同批次不能保存到同一个文件')
         if any(os.path.lexists(path) for path in targets):
             raise ValueError('目标文件已存在，请另选文件名')
+        preset=self.workbook_preset()
         def convert():
             if not as_json:
                 from app import command, BASE
@@ -285,12 +319,22 @@ class DesktopController:
                         if montage is not None:data['横排拼图']=str(montage)
                         conversion_input=Path(temporary)/'转换.json'
                         conversion_input.write_text(json.dumps(data,ensure_ascii=False),encoding='utf8')
-                        result=subprocess.run(command('xlsx',str(conversion_input),'--output',str(path)),cwd=BASE,
+                        result=subprocess.run(command('xlsx',str(conversion_input),'--output',str(path),'--preset',preset),cwd=BASE,
                                               stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
                         if result.returncode or not path.is_file():raise RuntimeError('已转换 %d 个批次；%s 转换失败：%s'%(len(completed),name,result.stdout.decode('utf8',errors='replace')[-1000:]))
-                    try:path.rename(target)
+                    # Create the published file in the chosen folder so it inherits
+                    # that folder's ACL. Moving a file out of mkdtemp on the same
+                    # NTFS volume would retain the private temporary directory ACL.
+                    stream = tempfile.NamedTemporaryFile('wb', dir=target.parent, suffix='.pending', delete=False)
+                    staged = Path(stream.name)
+                    try:
+                        with stream, path.open('rb') as source_stream:
+                            shutil.copyfileobj(source_stream, stream)
+                        staged.rename(target)
                     except FileExistsError as error:
                         raise ValueError('已保存 %d 个批次；目标文件已存在：%s'%(len(completed),target)) from error
+                    finally:
+                        staged.unlink(missing_ok=True)
                     completed.append(target)
             return completed
         def done(paths):
@@ -308,9 +352,10 @@ class DesktopController:
         source,output=Path(source),Path(output)
         if source.suffix.lower()!='.json' or output.suffix.lower()!='.xlsx':
             raise ValueError('请选择JSON来源和xlsx目标文件')
+        preset=self.workbook_preset()
         def convert():
             from app import command,BASE
-            result=subprocess.run(command('xlsx',str(source),'--output',str(output)),cwd=BASE,
+            result=subprocess.run(command('xlsx',str(source),'--output',str(output),'--preset',preset),cwd=BASE,
                                   stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                                   creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode:

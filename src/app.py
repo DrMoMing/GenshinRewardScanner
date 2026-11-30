@@ -764,13 +764,14 @@ class ScanService:
         if self.consumer is not None:
             self.connection_info=None
             raise RuntimeError(self.consumer_failure('表格进程已退出；请检查日志，确认目标文件未被锁定后重新启动扫描。'))
-        from user_controls import read_settings
+        from user_controls import read_settings, excel_preset
         settings=read_settings(self.hotkeys.SETTINGS_PATH)
         self.target=Path(settings.get('xlsx_target') or self.auto_target).resolve()
         for suffix in ('.ready','.started','.ack','.probe'):
             Path(str(self.journal)+suffix).unlink(missing_ok=True)
         self.journal.write_text('',encoding='utf-8')
         argv=command('xlsx','--watch',str(self.journal),'--output',str(self.target),'--sheet',settings.get('xlsx_sheet') or '获得物','--persistent')
+        argv.extend(('--preset',excel_preset(settings.get('excel_preset'))))
         if settings.get('live_excel',False):argv.append('--live-excel')
         self.consumer_log=self.journal.with_suffix('.表格.log').open('w',encoding='utf-8')
         consumer_env=dict(os.environ);consumer_env['DOMAIN_OWNER_PID']=str(os.getpid())

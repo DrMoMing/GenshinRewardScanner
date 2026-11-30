@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
@@ -100,6 +101,74 @@ namespace NativeWpf
         public string Name { get; private set; }
         public object Value { get; private set; }
         public SettingChangedEventArgs(string name, object value) { Name = name; Value = value; }
+    }
+
+    sealed class PresetPreviewRow : FrameworkElement
+    {
+        static readonly FontFamily Font = new FontFamily("Microsoft YaHei UI");
+        readonly IList<string> _values;
+        readonly IList<double> _widths;
+        readonly bool _header;
+        readonly Brush _text;
+        readonly Pen _line;
+        int _firstColumn, _lastColumn;
+        bool _inViewport;
+
+        public PresetPreviewRow(IList<string> values, IList<double> widths, bool header, Brush text, Brush line)
+        {
+            _values = values;
+            _widths = widths;
+            _header = header;
+            _text = text;
+            _line = new Pen(line, 1);
+            double totalWidth = 0;
+            foreach (double width in widths) totalWidth += width;
+            Width = totalWidth;
+            Height = header ? 34 : 30;
+        }
+
+        public void SetViewport(double left, double right, bool rowVisible)
+        {
+            int first = 0, last = 0;
+            if (rowVisible)
+            {
+                double x = 0;
+                while (first < _widths.Count && x + _widths[first] <= left) x += _widths[first++];
+                last = first;
+                while (last < _widths.Count && x < right) x += _widths[last++];
+            }
+            if (_inViewport == rowVisible && _firstColumn == first && _lastColumn == last) return;
+            _inViewport = rowVisible;
+            _firstColumn = first;
+            _lastColumn = last;
+            InvalidateVisual();
+        }
+
+        protected override void OnRender(DrawingContext drawing)
+        {
+            base.OnRender(drawing);
+            if (!_inViewport) return;
+            var typeface = new Typeface(Font, FontStyles.Normal, _header ? FontWeights.SemiBold : FontWeights.Normal, FontStretches.Normal);
+            double x = 0;
+            double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            for (int i = 0; i < _firstColumn; i++) x += _widths[i];
+            double left = x;
+            for (int i = _firstColumn; i < _lastColumn; i++)
+            {
+                double width = _widths[i];
+                if (_values[i].Length > 0)
+                {
+                    var text = new FormattedText(_values[i], System.Globalization.CultureInfo.CurrentUICulture,
+                        FlowDirection.LeftToRight, typeface, _header ? 10 : 11, _text, dpi) {
+                        MaxTextWidth = width - 14, MaxLineCount = 1, Trimming = TextTrimming.CharacterEllipsis
+                    };
+                    drawing.DrawText(text, new Point(x + 7, (Height - text.Height) / 2));
+                }
+                x += width;
+                drawing.DrawLine(_line, new Point(x - .5, 0), new Point(x - .5, Height));
+            }
+            drawing.DrawLine(_line, new Point(left, Height - .5), new Point(x, Height - .5));
+        }
     }
 
     public sealed class RuntimeViewModel : NotifyBase
@@ -405,6 +474,7 @@ namespace NativeWpf
             _preview=preview;
             _json.MaxJsonLength = 8 * 1024 * 1024;
             _json.RecursionLimit = 100;
+            LoadExcelPresetPreviews();
             _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.5) };
             _toastTimer.Tick += delegate { _toastTimer.Stop(); Find<Border>("Toast").Visibility = Visibility.Collapsed; };
             _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(320) };
@@ -457,6 +527,24 @@ namespace NativeWpf
             Find<Button>("WindowClose").Click += delegate { _window.Close(); };
             Find<RadioButton>("NavScan").Checked += delegate { if (!_switching) SetPage("scan"); };
             Find<RadioButton>("NavSpace").Checked += delegate { if (!_switching) SetPage("space"); };
+            Find<RadioButton>("NavPresets").Checked += delegate { if (!_switching) SetPage("presets"); };
+            Find<ComboBox>("ExcelPresetChoice").SelectionChanged += delegate { RefreshExcelPresetButton(); };
+            Find<Button>("EnableExcelPreset").Click += delegate {
+                _savingExcelPreset = SendAction("enable_excel_preset", ExcelPresetArgs(SelectedExcelPreset()), null);
+                RefreshExcelPresetButton();
+            };
+            foreach (string buttonName in ExcelPresetTabs)
+            {
+                Button tab = Find<Button>(buttonName);
+                tab.Click += delegate { SelectExcelPresetPreview((string)tab.Tag); };
+            }
+            Find<ComboBox>("ExcelPresetPreviewSheet").SelectionChanged += delegate { RenderExcelPresetPreview(); };
+            var preview = Find<ListBox>("ExcelPresetPreviewGrid");
+            var previewScroll = Find<ScrollViewer>("ExcelPresetPreviewScroll");
+            previewScroll.ScrollChanged += delegate { UpdatePresetPreviewViewport(preview, previewScroll); };
+            preview.CommandBindings.Add(new CommandBinding(ApplicationCommands.Copy,
+                delegate { CopyPresetPreviewRows(preview); },
+                delegate(object sender, CanExecuteRoutedEventArgs args) { args.CanExecute = preview.SelectedItems.Count > 0; }));
             Find<RadioButton>("NavSettings").Checked += delegate { if (!_switching) SetPage("settings"); };
             Find<RadioButton>("NavHelp").Checked += delegate { if (!_switching) SetPage("help"); };
 
@@ -540,6 +628,7 @@ namespace NativeWpf
             };
             Find<Button>("TutSpace").Click += delegate { ScrollTo("TutSpaceArticle"); };
             Find<Button>("TutFaq").Click += delegate { ScrollTo("TutFaqArticle"); };
+            Find<Button>("TutPresets").Click += delegate { ScrollTo("TutPresetsArticle"); };
             Find<Button>("OpenSoundFolder").Click += delegate { SendAction("open_sound_folder", null, Find<Button>("OpenSoundFolder")); };
             Find<Button>("PreviewScreenshot").Click += delegate { SendAction("preview_sound", SoundArgs("capture"), Find<Button>("PreviewScreenshot")); };
             Find<Button>("PreviewComplete").Click += delegate { SendAction("preview_sound", SoundArgs("success"), Find<Button>("PreviewComplete")); };
@@ -638,11 +727,13 @@ namespace NativeWpf
             Find<ScrollViewer>("PageSpace").Padding = pagePadding;
             Find<ScrollViewer>("PageSettings").Padding = pagePadding;
             Find<ScrollViewer>("PageHelp").Padding = pagePadding;
+            Find<ScrollViewer>("PagePresets").Padding = pagePadding;
             double h1 = (narrow || shortHeight) ? 23 : 25;
             Find<TextBlock>("ScanPageTitle").FontSize = h1;
             Find<TextBlock>("SpacePageTitle").FontSize = h1;
             Find<TextBlock>("SettingsPageTitle").FontSize = h1;
             Find<TextBlock>("HelpPageTitle").FontSize = h1;
+            Find<TextBlock>("PresetsPageTitle").FontSize = h1;
             Find<StackPanel>("StatusContent").Margin = shortHeight ? new Thickness(16, 13, 16, 11) : (compact ? new Thickness(18, 16, 18, 13) : new Thickness(20, 18, 20, 14));
             Find<Border>("StatusBoard").Margin = new Thickness(0, shortHeight ? 10 : 16, 0, 0);
             Find<TextBlock>("StatusDetailText").Margin = new Thickness(0, shortHeight ? 7 : 10, 0, 0);
@@ -651,7 +742,7 @@ namespace NativeWpf
             Find<Grid>("StatusFoot").Margin = new Thickness(0, shortHeight ? 7 : 10, 0, 0);
             Find<Grid>("ScanGrid").Margin = new Thickness(0, shortHeight ? 10 : 12, 0, 0);
             Thickness panelPadding = shortHeight ? new Thickness(14) : new Thickness(16);
-            string[] panelNames = new string[] { "ScanTaskPanel", "SetupPanel", "BatchPanel", "SpaceSummaryPanel", "ProtectionPanel", "AutoPanel", "ExportPanel", "ShortcutsPanel", "SoundPanel", "OverlayPanel", "PerformancePanel" };
+            string[] panelNames = new string[] { "ScanTaskPanel", "SetupPanel", "BatchPanel", "SpaceSummaryPanel", "ProtectionPanel", "AutoPanel", "ExportPanel", "ShortcutsPanel", "SoundPanel", "OverlayPanel", "PerformancePanel", "PresetPanel" };
             foreach (string panelName in panelNames) Find<Border>(panelName).Padding = panelPadding;
             Border stateIcon = Find<Border>("StateIconBorder");
             double iconSize = (narrow || shortHeight) ? 42 : 46;
@@ -962,6 +1053,22 @@ namespace NativeWpf
                         Find<TextBlock>("ShortcutCaptureStatus").Text = B(message,"ok") ? "快捷键已保存。" : S(message,"error");
                         _runtimeSignature = "";
                     }
+                    if (actionName == "excel_preset_preview")
+                    {
+                        var preview = AsDict(message, "data");
+                        string preset = S(preview, "preset");
+                        if (B(message, "ok") && preset.Length > 0)
+                        {
+                            _excelPresetPreviews[preset] = preview;
+                            if (preset == _viewedExcelPreset) RenderExcelPresetPreview();
+                        }
+                    }
+                    if (actionName == "enable_excel_preset")
+                    {
+                        _savingExcelPreset = false;
+                        if (B(message, "ok")) ApplyActiveExcelPreset(S(AsDict(message, "data"), "preset"));
+                        RefreshExcelPresetButton();
+                    }
                     if (requestId == _productRequest)
                     {
                         string result = actionName == "export_batch_json" ? "导出" : "转换";
@@ -1057,6 +1164,7 @@ namespace NativeWpf
             try
             {
                 if (settings.ContainsKey("single_workers")) _vm.Settings.SingleWorkers = I(settings, "single_workers", 2);
+                if (settings.ContainsKey("excel_preset")) ApplyActiveExcelPreset(S(settings, "excel_preset"));
                 if (settings.ContainsKey("row_info") && !_settingRequests.ContainsKey("row_info")) _vm.Settings.RowInfo = B(settings, "row_info");
                 if (settings.ContainsKey("xlsx_target"))
                 {
@@ -1869,22 +1977,198 @@ namespace NativeWpf
             return "—";
         }
 
+        static readonly string[] ExcelPresetTabs = {"ExcelPresetOriginal", "ExcelPresetClear", "ExcelPresetLetters"};
+        string _activeExcelPreset = "original";
+        string _viewedExcelPreset = "original";
+        bool _savingExcelPreset;
+        readonly Dictionary<string, Dictionary<string, object>> _excelPresetPreviews =
+            new Dictionary<string, Dictionary<string, object>>();
+        string _renderedExcelPreset;
+        int _renderedExcelSheet = -1;
+
+        void LoadExcelPresetPreviews()
+        {
+            using (Stream stream = typeof(NativeDesktopHost).Assembly.GetManifestResourceStream("ExcelPresetPreviews.json"))
+            {
+                if (stream == null) return;
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                {
+                    var samples = AsDict(_json.DeserializeObject(reader.ReadToEnd()));
+                    foreach (var sample in samples) _excelPresetPreviews[sample.Key] = AsDict(sample.Value);
+                }
+            }
+        }
+
+        static Dictionary<string, object> ExcelPresetArgs(string preset)
+        {
+            return new Dictionary<string, object> {{"preset", preset}};
+        }
+
+        string SelectedExcelPreset()
+        {
+            var selected = Find<ComboBox>("ExcelPresetChoice").SelectedItem as ComboBoxItem;
+            return selected == null ? "" : (string)selected.Tag;
+        }
+
+        void RefreshExcelPresetButton()
+        {
+            string selected = SelectedExcelPreset();
+            var button = Find<Button>("EnableExcelPreset");
+            button.Content = _savingExcelPreset ? "正在启用" : selected == _activeExcelPreset ? "已启用" : "确定";
+            button.IsEnabled = _connected && !_savingExcelPreset && selected != "" && selected != _activeExcelPreset;
+        }
+
+        void ApplyActiveExcelPreset(string preset)
+        {
+            if (preset == _activeExcelPreset) return;
+            var choice = Find<ComboBox>("ExcelPresetChoice");
+            foreach (ComboBoxItem item in choice.Items)
+            {
+                if ((string)item.Tag != preset) continue;
+                _activeExcelPreset = preset;
+                choice.SelectedItem = item;
+                RefreshExcelPresetButton();
+                break;
+            }
+        }
+
+        void SelectExcelPresetPreview(string preset)
+        {
+            _viewedExcelPreset = preset;
+            var intro = Find<TextBlock>("ExcelPresetPreviewDescription");
+            intro.Text = "下方使用示例数据。";
+            if (preset == "clear") intro.Text += "对生命值、攻击力、防御力的百分比形式，在词条名后加了百分号以区分数值型。";
+            if (preset == "letters") intro.Text += "对副词条涉及的词条名，改成了更易处理分析的字母形式。";
+            foreach (string name in ExcelPresetTabs)
+            {
+                var button = Find<Button>(name);
+                SetSubTab(button, (string)button.Tag == preset);
+            }
+            RenderExcelPresetPreview();
+            if (_connected && !_excelPresetPreviews.ContainsKey(preset))
+                SendAction("excel_preset_preview", ExcelPresetArgs(preset), null);
+        }
+
+        void RenderExcelPresetPreview()
+        {
+            var grid = Find<ListBox>("ExcelPresetPreviewGrid");
+            int selected = Find<ComboBox>("ExcelPresetPreviewSheet").SelectedIndex;
+            if (selected == _renderedExcelSheet && _viewedExcelPreset == _renderedExcelPreset) return;
+            grid.ItemsSource = null;
+            _renderedExcelPreset = null;
+            _renderedExcelSheet = -1;
+            Dictionary<string, object> preview;
+            object data;
+            if (!_excelPresetPreviews.TryGetValue(_viewedExcelPreset, out preview) ||
+                !preview.TryGetValue("sheets", out data)) return;
+            int sheetIndex = selected;
+            foreach (object entry in (IEnumerable)data)
+            {
+                if (sheetIndex-- != 0) continue;
+                var sheet = AsDict(entry);
+                var headers = new List<string>();
+                var widths = new List<double>();
+                foreach (object title in (IEnumerable)sheet["columns"])
+                {
+                    headers.Add(title as string ?? "");
+                    widths.Add(ExcelPreviewColumnWidth(title as string));
+                }
+                var rows = new List<ListBoxItem> { MakePresetPreviewRow(grid, headers, widths, headers, true, false) };
+                bool alternate = false;
+                foreach (object row in (IEnumerable)sheet["rows"])
+                {
+                    var values = new List<string>();
+                    foreach (object cell in (IEnumerable)row) values.Add(Convert.ToString(cell, System.Globalization.CultureInfo.InvariantCulture));
+                    rows.Add(MakePresetPreviewRow(grid, values, widths, headers, false, alternate));
+                    alternate = !alternate;
+                }
+                grid.Width = ((PresetPreviewRow)rows[0].Content).Width;
+                grid.Height = 34 + (rows.Count - 1) * 30;
+                grid.ItemsSource = rows;
+                _renderedExcelPreset = _viewedExcelPreset;
+                _renderedExcelSheet = selected;
+                var scroll = Find<ScrollViewer>("ExcelPresetPreviewScroll");
+                scroll.ScrollToTop();
+                scroll.ScrollToLeftEnd();
+                UpdatePresetPreviewViewport(grid, scroll);
+                break;
+            }
+        }
+
+        static void UpdatePresetPreviewViewport(ListBox grid, ScrollViewer scroll)
+        {
+            double top = 0;
+            double bottom = scroll.VerticalOffset + scroll.ViewportHeight;
+            foreach (ListBoxItem item in grid.Items)
+            {
+                var row = (PresetPreviewRow)item.Content;
+                row.SetViewport(scroll.HorizontalOffset, scroll.HorizontalOffset + scroll.ViewportWidth,
+                    top < bottom && top + row.Height > scroll.VerticalOffset);
+                top += row.Height;
+            }
+        }
+
+        static ListBoxItem MakePresetPreviewRow(ListBox grid, List<string> values, List<double> widths, List<string> headers, bool header, bool alternate)
+        {
+            var row = new PresetPreviewRow(values, widths, header,
+                (Brush)grid.FindResource(header ? "MutedBrush" : "InkSoftBrush"), (Brush)grid.FindResource("LineBrush"));
+            var item = new ListBoxItem { Content = row, Tag = string.Join("\t", values) };
+            if (header || alternate) item.SetResourceReference(Control.BackgroundProperty, "SurfaceSoftBrush");
+            var description = new List<string>();
+            for (int i = 0; i < headers.Count; i++)
+            {
+                if (headers[i].Length == 0 || values[i].Length == 0) continue;
+                description.Add(header ? headers[i] : headers[i] + " " + values[i]);
+            }
+            AutomationProperties.SetName(item, string.Join("，", description));
+            return item;
+        }
+
+        void CopyPresetPreviewRows(ListBox grid)
+        {
+            var rows = new List<string>();
+            foreach (ListBoxItem item in grid.Items)
+                if (item.IsSelected) rows.Add((string)item.Tag);
+            if (rows.Count == 0) return;
+            try { Clipboard.SetText(string.Join(Environment.NewLine, rows)); }
+            catch (ExternalException) { ShowToast("剪贴板正被占用，请重试。"); }
+        }
+
+        static double ExcelPreviewColumnWidth(string title)
+        {
+            if (title == null) return 20;
+            switch (title)
+            {
+                case "开始时间":
+                case "结束时间":
+                case "状态": return 176;
+                case "主词条名称": return 142;
+                case "名称":
+                case "套装": return 116;
+                default: return Math.Max(60, title.Length * 14 + 22);
+            }
+        }
+
         void SetPage(string page)
         {
             _switching = true;
             Find<ScrollViewer>("PageScan").Visibility = page == "scan" ? Visibility.Visible : Visibility.Collapsed;
             Find<ScrollViewer>("PageSpace").Visibility = page == "space" ? Visibility.Visible : Visibility.Collapsed;
+            Find<ScrollViewer>("PagePresets").Visibility = page == "presets" ? Visibility.Visible : Visibility.Collapsed;
             Find<ScrollViewer>("PageSettings").Visibility = page == "settings" ? Visibility.Visible : Visibility.Collapsed;
             Find<ScrollViewer>("PageHelp").Visibility = page == "help" ? Visibility.Visible : Visibility.Collapsed;
             Find<RadioButton>("NavScan").IsChecked = page == "scan";
             Find<RadioButton>("NavSpace").IsChecked = page == "space";
+            Find<RadioButton>("NavPresets").IsChecked = page == "presets";
             Find<RadioButton>("NavSettings").IsChecked = page == "settings";
             Find<RadioButton>("NavHelp").IsChecked = page == "help";
-            _vm.CurrentPageTitle = page == "scan" ? "扫描主页" : page == "space" ? "产出 / 空间" : page == "settings" ? "设置" : "教程 / 许可 / 关于";
+            _vm.CurrentPageTitle = page == "scan" ? "扫描主页" : page == "space" ? "产出 / 空间" :
+                page == "presets" ? "表格输出内容预设" : page == "settings" ? "设置" : "教程 / 许可 / 关于";
             _switching = false;
             Dictionary<string,object> notice=new Dictionary<string,object>();
             notice["type"]="page";notice["page"]=page;
             Send(notice);
+            if (page == "presets") SelectExcelPresetPreview(_viewedExcelPreset);
         }
 
         void SetHelpTab(string tab)
@@ -2239,7 +2523,12 @@ namespace NativeWpf
 
         void SetConnected(bool connected)
         {
+            bool connectionChanged = connected != _connected;
             _connected = connected;
+            if (!connected) _savingExcelPreset = false;
+            if (connectionChanged) RefreshExcelPresetButton();
+            if (connectionChanged && connected && Find<ScrollViewer>("PagePresets").Visibility == Visibility.Visible)
+                SelectExcelPresetPreview(_viewedExcelPreset);
             _vm.HostBadge = connected ? "本地运行" : "正在读取";
             _vm.HostCardState = connected ? "已连接" : "正在连接";
             _vm.HostCardDetail = connected

@@ -318,7 +318,9 @@ def run(service, H, memory_preview=False, test_driver=None):
         listener_stop();waiting[0]=False;arm_after[0]=arm
         service.reset_cancel()
         cancel_requested[0]=False
-        save_options();options=(target.get().strip(),live.get(),sheet.get());busy[0]=True;status.set('连接/打开工作簿并检查可写性；此时不操作游戏。')
+        save_options()
+        options=(target.get().strip(),live.get(),sheet.get(),U.excel_preset(U.read_settings(H.SETTINGS_PATH).get('excel_preset')))
+        busy[0]=True;status.set('连接/打开工作簿并检查可写性；此时不操作游戏。')
         if overlay:overlay.model.scanner('加载中')
         loading.show();loading.start(80)
         def work():
@@ -329,8 +331,8 @@ def run(service, H, memory_preview=False, test_driver=None):
                     events.put(('progress','正在检测内存预算…'))
                     service.check_start_memory()
                 desired=Path(options[0]).resolve() if options[0] else service.auto_target.resolve()
-                if service.consumer is not None and (desired!=service.target or getattr(service,'gui_mode',None)!=(options[1],options[2])):service.close(keep_page=True)
-                service.gui_mode=(options[1],options[2])
+                if service.consumer is not None and (desired!=service.target or getattr(service,'gui_mode',None)!=options[1:]):service.close(keep_page=True)
+                service.gui_mode=options[1:]
                 had_consumer=service.consumer is not None
                 parallel_models=arm and not had_consumer and hasattr(service,'prepare_models')
                 events.put(('progress','准备 1/4：连接工作簿并检查可写性…'))
@@ -405,8 +407,9 @@ def run(service, H, memory_preview=False, test_driver=None):
             reject(reason);return
         save_options()
         desired=Path(target.get()).resolve() if target.get().strip() else service.auto_target.resolve()
-        reconnect=service.consumer is not None and (desired!=service.target or getattr(service,'gui_mode',None)!=(live.get(),sheet.get()))
-        service.gui_mode=(live.get(),sheet.get())
+        workbook_mode=(live.get(),sheet.get(),U.excel_preset(U.read_settings(H.SETTINGS_PATH).get('excel_preset')))
+        reconnect=service.consumer is not None and (desired!=service.target or getattr(service,'gui_mode',None)!=workbook_mode)
+        service.gui_mode=workbook_mode
         if not pending_singles:service.reset_cancel()
         active_action[0]=action
         task_failure[0]=''
